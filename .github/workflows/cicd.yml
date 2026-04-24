@@ -1,0 +1,205 @@
+name: 🚀 CI/CD — Blue-Green Deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'deploy yoki rollback'
+        required: true
+        default: 'deploy'
+        type: choice
+        options: [deploy, rollback]
+
+jobs:
+  # ══════════════════════════════════════════════
+  # 1. TEST
+  # ══════════════════════════════════════════════
+  test:
+    name: 🧪 Test & Lint
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: test_db
+          POSTGRES_USER: test_user
+          POSTGRES_PASSWORD: test_pass
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: 📦 Install dependencies
+        run: |
+          pip install --upgrade pip
+          grep -v -E "^torch|^torchvision|^easyocr|^opencv-python==" requirements.txt > requirements_ci.txt
+          pip install -r requirements_ci.txt
+
+      - name: 🔍 Lint
+        run: |
+          pip install flake8
+          flake8 . --max-line-length=120 --exclude=migrations,__pycache__
+
+      - name: ✅ Migrate & Test
+        env:
+          SECRET_KEY: "ci-secret-key-not-for-production"
+          DEBUG: "True"
+          DB_ENGINE: django.db.backends.postgresql
+          DB_NAME: test_db
+          DB_USER: test_user
+          DB_PASSWORD: test_pass
+          DB_HOST: localhost
+          DB_PORT: "5432"
+          ALLOWED_HOSTS: "localhost,127.0.0.1"
+          CORS_ALLOWED_ORIGINS: "http://localhost:3000"
+          CSRF_TRUSTED_ORIGINS: "http://localhost:3000"
+        run: |
+          python manage.py migrate --noinput
+          python manage.py test --verbosity=2
+
+  # ══════════════════════════════════════════════
+  # 2. BUILD & PUSH
+  # ══════════════════════════════════════════════
+  build:
+    name: 🐳 Build & Push Image
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.event_name != 'pull_request'
+
+    outputs:
+      image_tag: sha-${{ github.sha }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 🔐 Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 🏷️ Set image tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/reklama-backend
+          tags: |
+            type=sha,prefix=sha-
+            type=raw,value=latest
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: 🔨 Build & Push
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ══════════════════════════════════════════════
+  # 3. DEPLOY — Blue-Green
+  # ══════════════════════════════════════════════
+  deploy:
+    name: 🟢 Blue-Green Deploy
+    runs-on: ubuntu-latest
+    needs: build
+    if: |
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'deploy'))
+
+    steps:
+      - name: 🚀 Deploy to VPS
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          port: ${{ secrets.VPS_PORT }}
+          script: |
+            set -e
+            cd /opt/reklama-backend
+
+            # GHCR login
+            echo "${{ secrets.GITHUB_TOKEN }}" | \
+              docker login ghcr.io -u ${{ github.actor }} --password-stdin
+
+            # Blue-Green deploy
+            bash deploy.sh sha-${{ github.sha }}
+
+      - name: 📢 Telegram — muvaffaqiyatli
+        if: success()
+        run: |
+          curl -s -X POST \
+            "https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendMessage" \
+            -d chat_id="${{ secrets.TELEGRAM_CHAT_ID }}" \
+            -d parse_mode="HTML" \
+            -d text="✅ <b>Deploy muvaffaqiyatli!</b>
+          🏷 Tag: <code>sha-${{ github.sha }}</code>
+          👤 Kim: <b>${{ github.actor }}</b>
+          🕐 Vaqt: $(date '+%d.%m.%Y %H:%M')"
+
+      - name: 📢 Telegram — xato
+        if: failure()
+        run: |
+          curl -s -X POST \
+            "https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendMessage" \
+            -d chat_id="${{ secrets.TELEGRAM_CHAT_ID }}" \
+            -d parse_mode="HTML" \
+            -d text="❌ <b>Deploy MUVAFFAQIYATSIZ!</b>
+          🏷 Tag: <code>sha-${{ github.sha }}</code>
+          👤 Kim: <b>${{ github.actor }}</b>
+          🕐 Vaqt: $(date '+%d.%m.%Y %H:%M')
+          📋 <a href='${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}'>Logni ko'rish</a>"
+
+  # ══════════════════════════════════════════════
+  # 4. ROLLBACK — GitHub Actions → Run workflow
+  # ══════════════════════════════════════════════
+  rollback:
+    name: ⏪ Rollback
+    runs-on: ubuntu-latest
+    if: |
+      github.event_name == 'workflow_dispatch' &&
+      github.event.inputs.action == 'rollback'
+
+    steps:
+      - name: ⏪ Rollback on VPS
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          port: ${{ secrets.VPS_PORT }}
+          script: |
+            cd /opt/reklama-backend
+            bash rollback.sh
+
+      - name: 📢 Telegram — rollback
+        if: success()
+        run: |
+          curl -s -X POST \
+            "https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendMessage" \
+            -d chat_id="${{ secrets.TELEGRAM_CHAT_ID }}" \
+            -d parse_mode="HTML" \
+            -d text="⏪ <b>Rollback muvaffaqiyatli!</b>
+          👤 Kim: <b>${{ github.actor }}</b>
+          🕐 Vaqt: $(date '+%d.%m.%Y %H:%M')"

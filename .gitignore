@@ -1,0 +1,5 @@
+.env
+nginx/active.conf
+.active_color
+.active_tag
+.rollback_tag
